@@ -60,14 +60,14 @@
     </section>
 
     <section>
-      <h2>Nhiệm vụ AI</h2><p>Nhập lệnh tiếng Anh. Áp dụng lệnh rồi mở Lập kế hoạch để xem đường đi. Để phân tích ảnh, chọn dịch vụ VLM đã khởi động.</p>
+      <h2>Nhiệm vụ AI</h2><p>Nhập một lệnh tiếng Anh. Để dùng lệnh trực tiếp, nhấn Áp dụng lệnh rồi mở Lập kế hoạch. Để robot chọn vật từ ảnh, dùng Chạy VLM bên dưới.</p>
       <div class="row">
         <input id="task-text" list="task-examples" placeholder="Câu lệnh, ví dụ: Pick up the red block and place it in the blue zone">
         <datalist id="task-examples"></datalist>
         <button id="task-apply">Áp dụng lệnh</button>
       </div>
       <div id="task-info" class="kv"></div>
-      <h3>Phân tích ảnh camera cổ tay bằng VLM</h3>
+      <h3>Phân tích ảnh camera cổ tay bằng VLM</h3><p>Bắt đầu từ cảnh vừa đặt lại. Trong cửa sổ kết quả, lập kế hoạch, kiểm tra các bước rồi nhấn Thực thi. Đóng cửa sổ không dừng robot.</p>
       <div class="row">
         <label>Chạy trên <select id="vlm-backend"></select></label>
         <button id="vlm-run" class="primary">Chạy VLM</button>
@@ -141,7 +141,7 @@
   <div class="dialog" role="dialog" aria-modal="true" aria-labelledby="vlm-title">
     <h2 id="vlm-title"></h2>
     <div id="vlm-body"></div>
-    <div class="row end"><button id="vlm-close" class="primary">Đóng</button></div>
+    <div class="row review-actions"><button id="vlm-stop" class="danger">■ DỪNG</button><button id="vlm-close" class="primary">Đóng</button></div>
   </div>
 </div>
 <div id="toast"></div>

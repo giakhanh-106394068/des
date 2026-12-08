@@ -7,7 +7,8 @@ Cách cài/chạy xem `README.md`; quy tắc làm việc xem `AGENT.MD`.
 và đã chạy thử **trên PC x86**: service HTTP, perception, gọi llama-server với SmolVLM thật, benchmark giai đoạn A
 (`edge/`, `scripts/vlm_stage_a.py`). **Chưa chạy gì trên board**: mọi số đo trong tài liệu này là của PC, chưa có
 latency/RAM của board. Phía PC đã có client (`runtime/edge_client.py`) và nút chạy VLM trong web UI, trên laptop hoặc
-UNO Q, kết quả hiện trong popup; chưa có executor chạy plan đó (mục 8, 10).
+UNO Q. Popup kết quả chạy tiếp plan một bước: lập kế hoạch với pose khối do perception đo rồi thực thi qua validator
+(mục 8). Chưa có executor nhiều bước (mục 10).
 
 ## 1. Mục tiêu
 
@@ -23,7 +24,7 @@ RAM bao nhiêu, và tỉ lệ thành công đầu-cuối là bao nhiêu.
 | 2. Communication | Service HTTP trên board, client trên PC | Một phần: `edge/server.py` + `runtime/edge_client.py` có test; web UI gọi service trên laptop (đã chạy với SmolVLM và LFM2.5-VL thật) hoặc UNO Q (**chưa thử**, chưa có board) |
 | 3. MuJoCo env | UR3e, 2F-85, camera RGB và RGB-D, khối, ô thả | **Đã có**: scene `rgb_sorting_table`, `rgb_sorting_wall`, ... |
 | 4. Skill library | IK analytic/numerical, A*, RRT, expert gắp-thả 8 giai đoạn | **Đã có** |
-| 5. Task integration | Kiểm tra task plan, executor nhiều bước | Một phần: `ground_command` kiểm màu/ô, `tasks/plan.py` có plan chuẩn để chấm điểm; chưa có executor |
+| 5. Task integration | Kiểm tra task plan, executor nhiều bước | Một phần: `ground_command` kiểm màu/ô, `tasks/plan.py` có plan chuẩn để chấm điểm; web UI chạy plan một bước với đích từ perception (`plan_vlm`); chưa có executor nhiều bước |
 | 6. Closed loop | Kiểm tra kết quả, recovery, replan | Một phần: expert lập lại giai đoạn sau STOP; chưa có vòng chụp lại → hỏi lại board |
 | 7. Benchmark | Accuracy, latency, success rate | Một phần: `summary.json` của expert; `scripts/vlm_stage_a.py` (task plan); perception đo bằng test; chưa có success rate đầu-cuối |
 
@@ -260,7 +261,8 @@ Executor chạy lần lượt từng bước:
 | Plan chuẩn + chấm điểm (giai đoạn A) | `src/fable_robot/tasks/plan.py` | **Đã có**: dùng `read_instruction` làm baseline |
 | Benchmark task plan | `scripts/vlm_stage_a.py` | **Đã có**: gọi thẳng llama-server |
 | HTTP client của PC | `src/fable_robot/runtime/edge_client.py` | **Đã có**: stdlib `urllib` + numpy + Pillow; mọi lỗi (không kết nối, timeout, HTTP 4xx/5xx, reply sai dạng) thành `EdgeClientError` |
-| Gọi VLM từ web UI | `webui/session.py` (`vlm_plan`), `static/app.js` (popup) | **Đã có**: chọn laptop hoặc UNO Q; worker gửi request, mô phỏng vẫn chạy; chỉ hiển thị, robot không chạy theo |
+| Gọi VLM từ web UI | `webui/session.py` (`vlm_plan`), `static/app.js` (popup) | **Đã có**: chọn laptop hoặc UNO Q; worker gửi request, mô phỏng vẫn chạy; popup hiện câu trả lời VLM và chuỗi khối kỹ năng sinh từ nó: phát hiện vật → tiếp cận vật (motion plan) → gắp vật → tới điểm thả (motion plan) → thả vật → về home |
+| Chạy plan một bước từ web UI | `webui/session.py` (`plan_vlm`, `execute_plan`), `tasks/blocks.py` (`PerceivedTarget`) | **Đã có**: người dùng bấm Lập kế hoạch rồi Thực thi. Khối và ô theo VLM; đích gắp là pose perception, tâm ô từ config; expert chạy thử cả chuỗi trong mô phỏng, rồi thực thi đúng chuỗi action đó qua validator. Mỗi stage của expert thuộc một khối kỹ năng (`PICK_PLACE_SKILLS`); telemetry báo khối đang lập kế hoạch/thực thi và khối gây lỗi. Chỉ từ cảnh vừa reset (khối còn ở chỗ reset đặt) |
 | Tự khởi động service trên laptop | `src/fable_robot/runtime/edge_local.py` | **Đã có**: llama-server + service edge là tiến trình con của web UI, log trong thư mục run |
 | Kiểm tra plan với cảnh và `objects` | `_vlm_review` trong `webui/session.py` | Một phần, chỉ để hiển thị: màu/ô có trong cảnh, khối được nhìn thấy, không lặp khối, cảnh đổi từ lúc chụp, so với cách đọc theo luật (`baseline_plan`). Executor sẽ cần bản dùng chung, ví dụ trong `tasks/plan.py` |
 | Executor nhiều bước | `src/fable_robot/runtime/executor.py` (đề xuất) | Chưa có. Bên trên vòng episode hiện có |
@@ -356,16 +358,19 @@ thử (mode `simulation` lưu sẵn `eih.png`).
 1. **Không chạy được nhiều bước liên tiếp.** `run_episode` luôn gọi `env.reset` (robot về home, khối được đặt lại);
    `BlockCommand` chỉ có một khối và một ô. Cần đổi khối đích mà không reset vật lý (ví dụ task tự đổi lệnh trên
    cảnh hiện tại) và một vòng thực thi bên trên episode.
-2. **Đích vẫn là pose thật.** `self.target = env.task` cố định trong constructor của hai expert. Cần truyền vào một
-   đích ước lượng có cùng giao diện (`pregrasp_poses`, `object_pose()`, `goal_position_m()`,
-   `release_closing_axis()`). Thay đổi nhỏ, vì chỗ nối đã có.
+2. **Đích vẫn là pose thật: đã xử lý cho expert gắp-thả khi chạy kết quả VLM.** `PerceivedTarget` (`tasks/blocks.py`)
+   có cùng giao diện (`pregrasp_poses`, `object_pose()`, `goal_position_m()`, `release_closing_axis()`), dựng từ pose
+   perception; web UI đặt nó vào `policy.target`. Expert reaching và nút Lập kế hoạch thường vẫn dùng pose thật.
+   Kiểm thử: perception lệch 60 mm thì lần chạy thử thất bại vì kẹp trượt khối (`tests/test_webui.py`).
 3. **Gọi board sẽ chặn web UI: đã xử lý cho nút VLM.** Thread sở hữu môi trường chỉ chụp ảnh và dựng request; một
    worker không chạm `Environment` gửi đi, kết quả về qua hàng đợi `vlm_results` và được kiểm trong `tick()`. Trong
    lúc chờ, mô phỏng, telemetry và STOP vẫn chạy. Executor sau này dùng lại cơ chế này. Chế độ headless thì chặn
    được, vì thời gian mô phỏng cũng dừng.
 4. **Còn thông tin đặc quyền ngoài đích:** `CollisionChecker` chép `qpos` thật của mô phỏng, nên planner thấy đúng
-   vị trí mọi khối; luật tiếp xúc dùng `target_geom_id` thật. Trong mô phỏng có thể chấp nhận, nhưng phải ghi rõ
-   trong kết quả benchmark. Với robot thật, mô hình va chạm phải lấy từ perception.
+   vị trí mọi khối; luật tiếp xúc dùng `target_geom_id` thật. Expert gắp-thả còn đo transform kẹp, kiểm tra tuột khối
+   và độ nâng bằng pose thật. Lần chạy thử của web UI dùng chính vật lý mô phỏng để xác nhận plan trước khi thực thi.
+   Trong mô phỏng có thể chấp nhận, nhưng phải ghi rõ trong kết quả benchmark. Với robot thật, mô hình va chạm phải
+   lấy từ perception.
 
 **Rủi ro thiết kế:**
 
@@ -397,7 +402,11 @@ hợp cần làm mục 1–3 ở trên, và chốt cách xử lý mục 4.
 - Không cam kết thời gian cứng: báo p50/p95/p99 và dùng timeout + hold phía PC.
 - **Web UI có hai nơi chạy VLM** (người dùng yêu cầu): laptop (`http://127.0.0.1:8090`, service + llama-server chạy
   ngay trên PC) và Arduino UNO Q (`http://127.0.0.1:8091`, cổng forward tới :8090 của board). Cùng service
-  `edge/server.py`, cùng API, chỉ khác URL. Kết quả hiện trong popup, chưa điều khiển robot.
+  `edge/server.py`, cùng API, chỉ khác URL.
+- **Popup VLM là chuỗi khối kỹ năng và điều khiển được robot** (người dùng yêu cầu, 08/12/2026; thay cho "chỉ hiển
+  thị"): kết quả VLM sinh chuỗi phát hiện vật → tiếp cận vật (motion plan) → gắp vật → tới điểm thả (motion plan) →
+  thả vật → về home, mỗi khối có trạng thái và số liệu riêng. Người dùng bấm Lập kế hoạch rồi Thực thi, robot không
+  tự chạy. Chỉ plan một bước; đích gắp lấy từ perception, tâm ô thả từ config; mọi action vẫn qua `SafetyValidator`.
 - **Chế độ laptop tự khởi động** (người dùng yêu cầu, không muốn mở nhiều terminal): khi service chưa trả lời,
   web UI chạy llama-server (qua `run_server.sh`) và `python -m edge.server` thành tiến trình con, rồi tắt chúng khi web
   UI dừng. Service đã chạy sẵn thì dùng luôn, không tắt. Model của laptop mặc định là LFM2.5-VL-450M (đúng 60/60 trên

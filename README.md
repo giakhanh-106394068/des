@@ -8,6 +8,21 @@ bộ kiểm tra an toàn, hai task (reaching, pick_place) với expert viết s�
 
 Đơn vị trong code: m, rad, s; quaternion wxyz; thứ tự khớp J1..J6 của UR3e.
 
+## Chạy nhanh trên Windows
+
+Bản giao diện này tích hợp [Fable_bootcamp của MinhPT1202](https://github.com/MinhPT1202/Fable_bootcamp/tree/minhpt). Mở PowerShell trong thư mục chứa `main.py`, dùng Python 3.11 trở lên và chạy một lần:
+
+```powershell
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+```
+
+Mở **Start.bat** để chạy mô phỏng. Giữ cửa sổ đó mở khi dùng [dashboard](http://127.0.0.1:8765). Khi cập nhật backend, dừng phiên cũ bằng Ctrl+C trước khi mở lại.
+
+**Thử VLM.** Trong Cấu hình, đặt lại cảnh. Vào Nhiệm vụ AI, chọn nguồn xử lý, nhập một lệnh như `Pick up the red block and place it in the red zone` nếu cảnh có khối và ô tương ứng. Bấm **Chạy VLM**, xem kết quả, lập kế hoạch rồi nhấn **Thực thi**. Mỗi lần xử lý một lệnh gắp và đặt.
+
+Mô phỏng cơ bản không cần UNO Q. Để chạy VLM trên Windows, đặt bộ llama.cpp cho Windows (gồm `llama-server.exe` và DLL đi kèm) trong `%USERPROFILE%\edge_vlm_pc\llama.cpp\build\bin` hoặc thư mục con `Release`. Đặt hai file GGUF trong `%USERPROFILE%\edge_vlm_pc\models` theo tên trong [configs/webui.yaml](configs/webui.yaml). Các file này không được cài bằng pip. Nếu dùng UNO Q, xem [hướng dẫn edge](edge/README.md).
+
 ## Cài đặt
 
 ```bash
@@ -71,10 +86,25 @@ cây tìm kiếm, vật cản nới rộng, đích của task), hai camera, nh�
 
 ### VLM trong web UI
 
-Chọn nơi chạy rồi bấm **Chạy VLM**. Mô phỏng vẫn chạy trong lúc chờ. Khi có kết quả, một popup liệt kê các nhiệm vụ
-VLM đưa ra (gắp khối nào, đặt vào ô nào) và so với cách đọc câu theo luật. Popup cũng kiểm kết quả với cảnh, liệt kê
-các khối perception thấy cùng sai số so với mô phỏng, và thời gian từng phần. **Xem kết quả** mở lại popup. Kết quả
-chỉ để xem: robot không tự chạy theo. Địa chỉ đặt trong `configs/webui.yaml`.
+Chọn nơi chạy rồi bấm **Chạy VLM**. Mô phỏng vẫn chạy trong lúc chờ. Perception và VLM chạy ở board/laptop; khi có
+kết quả, popup hiện câu trả lời của VLM (gắp khối nào, đặt vào ô nào, so với cách đọc câu theo luật) và chuỗi kỹ năng
+sinh từ câu trả lời đó. Mỗi kỹ năng là một khối có trạng thái và số liệu riêng:
+
+1. **Phát hiện vật** (perception): pose khối VLM chọn trong hệ `world`, yaw, sai số so với mô phỏng (chỉ để đánh giá).
+2. **Tiếp cận vật** (motion plan): tới tư thế tiền-gắp trên khối; planner, số waypoint, thời gian lập và chạy.
+3. **Gắp vật** (pick): hạ thẳng, đóng kẹp, nhấc lên.
+4. **Tới điểm thả** (motion plan): mang khối tới trên ô thả.
+5. **Thả vật** (place): hạ vào ô, mở kẹp, rút lên; ghi lượng xoay cổ tay khi thả.
+6. **Về home** (không gian khớp).
+
+Khối 2–6 chạy trên PC. **Lập kế hoạch chuyển động** cho expert gắp-thả chạy thử cả chuỗi với khối và ô VLM chọn; khối
+đang chạy thử sáng lên, và nếu thất bại thì khối gây lỗi được đánh dấu. Đích gắp là pose perception đo, không phải pose
+thật; tâm ô lấy từ cấu hình cảnh. **Thực thi** cho robot chạy đúng chuỗi action đã chạy thử, từng action qua validator,
+từng khối chuyển từ đang thực thi sang xong; DỪNG/Esc hủy. Sau cùng mô phỏng chấm kết quả. Chỉ chạy plan một bước.
+
+Robot không tự chạy: phải bấm **Lập kế hoạch** rồi **Thực thi** trong popup. Lập kế hoạch cần các khối còn nằm đúng chỗ
+reset đặt, cả lúc chụp lẫn lúc bấm; muốn chạy lại sau khi thực thi thì Reset cảnh rồi chạy VLM lại. **Xem kết quả**
+mở lại popup. Địa chỉ đặt trong `configs/webui.yaml`.
 
 - **laptop** (`vlm_laptop_url`, `http://127.0.0.1:8090`): cần build llama.cpp và tải model một lần theo
   `edge/README.md`, với `EDGE_ROOT=~/edge_vlm_pc`. Sau đó không cần mở thêm terminal.
@@ -126,8 +156,9 @@ python -m pytest -m "not slow"   # bỏ các lần chạy đầu-cuối
   (đã gặp 48, 501, 503: `no_continuous_ik`); ARM-vla cho kết quả y hệt. Episode đó được báo là lỗi lập kế hoạch,
   robot không chạy.
 - Chỉ có expert viết sẵn; không có VLA, thu dữ liệu, huấn luyện hay đánh giá (những phần đó vẫn ở ARM-vla).
-- VLM (web UI) chỉ đưa ra task plan để xem; chưa có executor chạy plan đó (`ARCHITECTURE.md` mục 8, 10).
-  Chế độ Arduino UNO Q chưa được thử vì chưa có board.
+- VLM (web UI) chỉ chạy plan một bước, từ cảnh vừa reset; chưa có executor nhiều bước hay vòng chụp lại rồi lập lại
+  kế hoạch (`ARCHITECTURE.md` mục 8, 10). Lần chạy thử dùng chính vật lý mô phỏng, và bộ kiểm tra va chạm vẫn thấy pose
+  thật của mọi khối, nên kết quả chưa phản ánh robot thật. Chế độ Arduino UNO Q chưa được thử vì chưa có board.
 
 ## Nguồn gốc
 

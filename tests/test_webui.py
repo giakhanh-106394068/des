@@ -18,7 +18,6 @@ from fable_robot.tasks.language import example_instructions, ground_command
 from fable_robot.types import Pose
 from fable_robot.webui.session import BusyError, CommandError, SimSession
 
-
 TEMPLATES = {"reaching": "Move above the {color} block",
              "pick_place": "Pick up the {color} block and place it in the {zone} zone"}
 
@@ -474,6 +473,95 @@ def test_vlm_plan_runs_beside_the_simulation_and_is_checked_against_the_scene(ma
                              "differently"]
 
 
+def test_a_vlm_answer_is_planned_and_executed_as_a_pick_and_place(make_session, edge_service):
+    _, edge_url = edge_service
+    s = make_session(task="pick_place", planner="bidirectional_rrt", webui={"vlm_laptop_url": edge_url})
+    with pytest.raises(CommandError, match="no finished VLM answer"):
+        run(s, "plan_vlm", {"id": 1})
+    task = s.env.task
+    # VLM chọn khối và ô khác lệnh hiện tại của episode: robot làm theo VLM, không theo lệnh cũ
+    color = next(c for c in task.object_colors if c != task.color)
+    zone = next(z for z in s.cfg.scene.place_zones if z != task.command.drop_zone)
+    sentence = f"Pick up the {color} block and place it in the {zone} zone"
+    run(s, "vlm_plan", {"backend": "laptop", "instruction": sentence})
+    v = finish_vlm(s)
+    assert v["state"] == "done" and v["steps"] == [{"color": color, "zone": zone}] and v["warnings"] == []
+    with pytest.raises(CommandError, match="no finished VLM answer"):
+        run(s, "plan_vlm", {"id": v["id"] + 1})
+
+    published = []  # khối kỹ năng trang thấy trong lúc chạy thử
+    publish = s._publish
+    s._publish = lambda force=False: (published.append(s.planning_skill), publish(force))[1]
+    summary = run(s, "plan_vlm", {"id": v["id"]})
+    s._publish = publish
+    skills = ["approach", "pick", "transfer", "place", "home"]
+    assert [k for k in dict.fromkeys(published) if k] == skills[:4] and s.planning_skill is None
+    assert summary["grasp_target"] == "perception" and s.plan["vlm_id"] == v["id"]
+    assert (task.color, task.command.drop_zone) == (color, zone)
+    blocks = summary["skills"]
+    assert [b["key"] for b in blocks] == skills and blocks[0]["start"] == 0
+    assert all(b["start"] + b["steps"] == n["start"] for b, n in zip(blocks, blocks[1:], strict=False))
+    assert blocks[-1]["start"] + blocks[-1]["steps"] == summary["steps"] and blocks[0]["route"] and blocks[2]["route"]
+    v = s._telemetry()["vlm"]
+    assert v["motion"]["state"] == "planned" and v["plan_current"] and v["motion"]["target"]["color"] == color
+    with pytest.raises(CommandError, match="not the plan of this VLM answer"):
+        run(s, "execute_plan", {"vlm_id": v["id"] + 1})
+
+    # DỪNG khi đang tiếp cận: tiến độ dừng ở khối đó; khối chưa bị chạm nên lập kế hoạch lại được
+    future = s.submit("execute_plan", {"vlm_id": v["id"]})
+    settle(s, 20)
+    future.result(timeout=0)
+    assert s._telemetry()["plan"]["run"]["skill"] == "approach"
+    s.request_stop()
+    settle(s, 2)
+    progress = s._telemetry()["plan"]["run"]
+    assert progress["end"] == "stopped" and progress["skill"] is None and 0 < progress["done"] < blocks[0]["steps"]
+    run(s, "plan_vlm", {"id": v["id"]})
+    future = s.submit("execute_plan", {"vlm_id": v["id"]})
+    s.tick()
+    future.result(timeout=0)
+    order = []
+    while s.motion:
+        order.append(s._telemetry()["plan"]["run"]["skill"])
+        s.tick()
+    assert list(dict.fromkeys(order)) == skills
+    progress = s._telemetry()["plan"]["run"]
+    assert progress["end"] == "done" and progress["done"] == progress["total"] == summary["steps"]
+    settle(s, 40)
+    assert task.evaluate()["success"] and s.env.collision_events == 0
+    assert not [k for k in s.safety.stats if k.startswith("rejected")]  # mọi action qua validator với luật của task
+    # khối đã rời chỗ reset đặt: khung hình VLM cũ không còn dùng để lập kế hoạch
+    with pytest.raises(CommandError, match="not where the scene reset put them"):
+        run(s, "plan_vlm", {"id": v["id"]})
+
+
+def test_a_vlm_plan_grasps_where_perception_saw_the_block_and_runs_one_step_only(make_session, edge_service):
+    llama, edge_url = edge_service
+    s = make_session(task="pick_place", planner="bidirectional_rrt", webui={"vlm_laptop_url": edge_url})
+    task, zones = s.env.task, s.cfg.scene.place_zones
+    color, zone = task.color, task.command.drop_zone
+    sentence = f"Pick up the {color} block and place it in the {zone} zone"
+    llama.answer = lambda *_: json.dumps({"steps": [{"color": c, "zone": z}
+                                                    for c, z in zip(task.object_colors[:2], zones[:2], strict=False)]})
+    run(s, "vlm_plan", {"backend": "laptop", "instruction": sentence})
+    with pytest.raises(CommandError, match="only one-step plans"):
+        run(s, "plan_vlm", {"id": finish_vlm(s)["id"]})
+
+    from llama_stub import perfect
+
+    llama.answer = perfect
+    run(s, "vlm_plan", {"backend": "laptop", "instruction": sentence})
+    v = finish_vlm(s)
+    previous = dict(s.episode_command)
+    # perception lệch 60 mm: đích gắp là pose perception chứ không phải pose thật, nên chạy thử kẹp trượt khối
+    next(o for o in s.vlm["detected"] if o["color"] == color)["position_m"][1] += 0.06
+    with pytest.raises(CommandError, match="did not succeed"):
+        run(s, "plan_vlm", {"id": v["id"]})
+    assert s.plan is None and s._telemetry()["vlm"]["motion"]["state"] == "failed"
+    assert s._telemetry()["vlm"]["motion"]["skill"] == "pick"  # khối hỏng: kẹp không trúng khối
+    assert s.episode_command == previous
+
+
 def test_vlm_errors_reach_the_page_and_the_session_keeps_running(make_session):
     with socket.socket() as probe:  # cổng vừa rảnh: không có service nào nghe
         probe.bind(("127.0.0.1", 0))
@@ -544,7 +632,7 @@ def fake_edge_root(tmp_path) -> Path:
     return root
 
 
-def test_laptop_vlm_starts_its_services_and_stops_them_with_the_web_ui(make_session, tmp_path):
+def test_laptop_vlm_starts_its_services_and_stops_them_with_the_web_ui(make_session, tmp_path, monkeypatch):
     root, edge_port, llama_port = fake_edge_root(tmp_path), free_port(), free_port()
     s = make_session(task="pick_place", planner="bidirectional_rrt",
                      webui={"vlm_laptop_url": f"http://127.0.0.1:{edge_port}", "vlm_laptop_root": str(root),
@@ -552,7 +640,23 @@ def test_laptop_vlm_starts_its_services_and_stops_them_with_the_web_ui(make_sess
                             "vlm_laptop_llama_port": llama_port, "vlm_startup_timeout_s": 60})
     laptop = s.info["vlm"]["backends"][0]
     assert laptop["autostart"] and {c["key"] for c in laptop["commands"]} == {"llama", "edge", "check"}
-    assert f"PORT={llama_port}" in laptop["commands"][0]["command"]
+    if sys.platform == "win32":
+        # Windows cannot execute the Python test double via a Unix shebang.
+        from fable_robot.runtime import edge_local
+        binary = root / "llama.cpp/build/bin/llama-server.exe"
+        binary.with_suffix("").rename(binary)
+        spawn = edge_local._spawn
+
+        def launch(local, name, args, env, cwd):
+            if name == "llama-server":
+                assert Path(args[0]) == binary
+                args = [sys.executable, *args]
+            spawn(local, name, args, env, cwd)
+
+        monkeypatch.setattr(edge_local, "_spawn", launch)
+        assert f"'--port' '{llama_port}'" in laptop["commands"][0]["command"]
+    else:
+        assert f"PORT={llama_port}" in laptop["commands"][0]["command"]
     color, zone = s.env.task.object_colors[0], s.cfg.scene.place_zones[-1]
     sentence = f"Pick up the {color} block and place it in the {zone} zone"
 
@@ -587,5 +691,6 @@ def test_laptop_vlm_names_what_is_missing(make_session, tmp_path):
                             "vlm_laptop_root": str(tmp_path / "no_llama")})
     run(s, "vlm_plan", {"backend": "laptop", "instruction": "Pick up the red block and place it in the green zone"})
     v = finish_vlm(s)
-    assert v["state"] == "error" and "llama-server not found" in v["error"] and "build_llama_cpp.sh" in v["error"]
+    assert v["state"] == "error" and "llama-server not found" in v["error"]
+    assert ("llama-server.exe" if sys.platform == "win32" else "build_llama_cpp.sh") in v["error"]
     assert not s.laptop_edge.procs and s.state == "ready"

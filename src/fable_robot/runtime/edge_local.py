@@ -50,9 +50,31 @@ def local_edge(web: WebUIProfile, log_dir: Path | None) -> LocalEdge:
                      mmproj=web.vlm_laptop_mmproj, startup_timeout_s=web.vlm_startup_timeout_s, log_dir=log_dir)
 
 
+def windows_llama(local: LocalEdge) -> list[str]:
+    directory = local.root / "llama.cpp" / "build" / "bin"
+    binary = directory / "llama-server.exe"
+    if not binary.exists() and (directory / "Release" / binary.name).exists():
+        binary = directory / "Release" / binary.name
+    models = local.root / "models"
+    return [str(binary), "-m", str(models / local.model), "--mmproj", str(models / local.mmproj),
+            "--host", "127.0.0.1", "--port", str(local.llama_port), "--alias", "edge-vlm",
+            "--parallel", "1", "-t", os.getenv("THREADS", "4"), "-c", os.getenv("CTX", "2048"), "-ngl", "0"]
+
+
 def manual_commands(local: LocalEdge) -> list[dict[str, str]]:
     """The commands that start the same two services by hand, one terminal each, then check them."""
     models = local.root / "models"
+    if os.name == "nt":
+        def quote(value):
+            return "'" + str(value).replace("'", "''") + "'"
+
+        return [
+            {"key": "llama", "command": "& " + " ".join(map(quote, windows_llama(local)))},
+            {"key": "edge", "command": f"cd {quote(PROJECT_ROOT)}\n$env:EDGE_PORT='{local.edge_port}'\n"
+                                       f"$env:EDGE_LLAMA_URL='http://127.0.0.1:{local.llama_port}'\n"
+                                       f"& {quote(sys.executable)} -m edge.server"},
+            {"key": "check", "command": f"Invoke-RestMethod http://127.0.0.1:{local.edge_port}/health"},
+        ]
     return [
         {"key": "llama", "command": f"cd {PROJECT_ROOT}\nEDGE_ROOT={local.root} \\\n  MODEL={models / local.model} \\\n"
                                     f"  MMPROJ={models / local.mmproj} \\\n  PORT={local.llama_port} \\\n"
@@ -106,8 +128,11 @@ def _start_missing(local: LocalEdge) -> None:
             del local.procs[name]
     llama_url = f"http://127.0.0.1:{local.llama_port}"
     if _status(f"{llama_url}/health") is None and "llama-server" not in local.procs:
-        binary = local.root / "llama.cpp" / "build" / "bin" / "llama-server"
+        command = windows_llama(local) if os.name == "nt" else ["bash", str(RUN_SERVER)]
+        binary = Path(command[0]) if os.name == "nt" else local.root / "llama.cpp/build/bin/llama-server"
         if not binary.is_file():
+            if os.name == "nt":
+                raise EdgeClientError(f"llama-server not found at {binary}. Install the Windows build with its DLLs.")
             raise EdgeClientError(f"llama-server not found at {binary}; build it with "
                                   f"EDGE_ROOT={local.root} bash edge/setup/build_llama_cpp.sh")
         for name in (local.model, local.mmproj):
@@ -115,7 +140,7 @@ def _start_missing(local: LocalEdge) -> None:
                 raise EdgeClientError(f"model file {local.root / 'models' / name} not found; download it with "
                                       f"EDGE_ROOT={local.root} VLM=lfm25 (or smolvlm) "
                                       f"bash edge/setup/download_models.sh")
-        _spawn(local, "llama-server", ["bash", str(RUN_SERVER)],
+        _spawn(local, "llama-server", command,
                {"EDGE_ROOT": str(local.root), "MODEL": str(local.root / "models" / local.model),
                 "MMPROJ": str(local.root / "models" / local.mmproj), "HOST": "127.0.0.1",
                 "PORT": str(local.llama_port)}, PROJECT_ROOT)

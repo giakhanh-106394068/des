@@ -7,7 +7,7 @@ import mujoco
 import numpy as np
 
 from fable_robot.config import ConfigError, SceneProfile, WorkspaceProfile
-from fable_robot.kinematics.transforms import rotation_error, top_down_rotation
+from fable_robot.kinematics.transforms import rot_z, rotation_error, top_down_rotation
 from fable_robot.planning.obstacle_map import Solid
 from fable_robot.simulation.randomizer import COLORS, sample_placements, table_layout
 from fable_robot.tasks.base import Task
@@ -21,6 +21,25 @@ class BlockTaskParams:
     pregrasp_offset_m: float
     success_hold_steps: int
     max_episode_steps: int
+
+
+@dataclass
+class PerceivedTarget:
+    """Target of the pick-and-place expert at a block pose measured by perception, in place of the simulator's pose:
+    the members the expert reads from the task. The drop zone stays the scene's static map."""
+    pose: Pose                         # khối đo được, hệ world: tâm (m) và yaw trục x của khối quanh z
+    pregrasp_poses: list[Pose]         # tư thế tiền-gắp trên pose đo được, xếp theo lượng xoay cổ tay
+    goal_m: np.ndarray                 # tâm khối khi nằm trong ô thả, lấy từ cấu hình cảnh
+    closing_axis: np.ndarray | None
+
+    def object_pose(self) -> Pose:
+        return self.pose
+
+    def goal_position_m(self) -> np.ndarray:
+        return self.goal_m.copy()
+
+    def release_closing_axis(self) -> np.ndarray | None:
+        return self.closing_axis
 
 
 class BlockTask(Task):
@@ -179,6 +198,16 @@ class BlockTask(Task):
                            key=lambda g: np.linalg.norm(rotation_error(current, g)))
         xyz = obj.pos + [0., 0., self.p.pregrasp_offset_m]
         return [Pose.from_matrix(xyz, rot) for rot in rotations]
+
+    def perceived_target(self, position_m, yaw_rad: float) -> PerceivedTarget:
+        """Expert target for the current command at a block pose measured by perception (world frame, m; yaw of the
+        block's x axis about z, rad); pre-grasp poses ordered from the TCP as it is now."""
+        pos = np.asarray(position_m, dtype=float)
+        if pos.shape != (3,) or not np.all(np.isfinite([*pos, yaw_rad])):
+            raise ValueError(f"{self.name}: a perceived block pose needs a finite position (3,) and yaw")
+        pose = Pose.from_matrix(pos, rot_z(float(yaw_rad)))
+        return PerceivedTarget(pose, self.pregrasp_poses_at(pose), self.goal_position_m(),
+                               self.release_closing_axis())
 
     def pregrasp_for(self, color: str) -> tuple[int, int, list[Pose]]:
         """Object index, geom ID and equivalent grasp poses ordered by wrist rotation."""

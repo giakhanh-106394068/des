@@ -45,7 +45,11 @@ TASK_TARGET_RGBA = (1.0, 1.0, 1.0, 0.9)  # trắng: khác màu trục và đư�
 # nơi chạy VLM -> (tên hiển thị, trường URL của service edge trong WebUIProfile)
 VLM_BACKENDS = {"laptop": ("laptop", "vlm_laptop_url"), "uno_q": ("Arduino UNO Q", "vlm_board_url")}
 VLM_PUBLIC = ("id", "state", "phase", "backend", "label", "url", "instruction", "steps", "rule_steps", "objects",
-              "warnings", "timings_ms", "model", "error", "round_trip_s", "startup_s")
+              "warnings", "timings_ms", "model", "error", "round_trip_s", "startup_s", "motion")
+# khối kỹ năng của chuỗi gắp-thả (popup VLM) -> giai đoạn của expert gắp-thả; "home" do web UI nối sau khi thả
+PICK_PLACE_SKILLS = {"approach": ("pre-grasp",), "pick": ("descend", "close", "lift"), "transfer": ("transfer",),
+                     "place": ("lower", "open", "retreat"), "home": ("home",)}
+SKILL_OF_STAGE = {stage: skill for skill, stages in PICK_PLACE_SKILLS.items() for stage in stages}
 
 
 class CommandError(ValueError):
@@ -54,6 +58,14 @@ class CommandError(ValueError):
 
 class BusyError(CommandError):
     """A command that needs a resting robot arrived during a motion."""
+
+
+class PlanFailed(CommandError):
+    """A pick-and-place dry run that failed; ``skill`` is the PICK_PLACE_SKILLS block it failed in."""
+
+    def __init__(self, message: str, skill: str):
+        super().__init__(message)
+        self.skill = skill
 
 
 @dataclass
@@ -157,8 +169,11 @@ class SimSession:
         self.renderer: mujoco.Renderer | None = None
         self.camera, self.view_ready = mujoco.MjvCamera(), False
         self.seed, self.episode_command = cfg.seed, {}
+        self.reset_blocks: np.ndarray | None = None  # vị trí khối ngay sau reset của episode đang chạy
         self.motion: deque[np.ndarray] = deque()
         self.motion_label = ""
+        self.motion_plan: dict | None = None    # kế hoạch đang thực thi: ghi tiến độ vào plan["run"]
+        self.planning_skill: str | None = None  # khối kỹ năng đang chạy thử (lập kế hoạch gắp-thả)
         self.state, self.halted = "starting", False
         self.messages: deque[dict] = deque(maxlen=MESSAGES_KEPT)
         self.plan: dict | None = None
@@ -252,6 +267,7 @@ class SimSession:
             except Exception:  # lỗi lập trình: dừng vật lý và báo; vẫn nhận lệnh cấu hình lại để thoát trạng thái này
                 log.exception("simulation step failed")
                 self.motion.clear()
+                self._end_plan_run("error", "simulation step failed")
                 self.halted = True
                 self._set_state("error", "simulation step failed and physics is halted; see the server log", "error")
             self._pace()
@@ -331,6 +347,7 @@ class SimSession:
             except Exception as e:  # lỗi lập trình: ghi traceback, báo cho trình duyệt; robot giữ reference cuối
                 log.exception("command %s failed", cmd.name)
                 self.motion.clear()
+                self._end_plan_run("error", f"command {cmd.name} failed")
                 if self.state == "planning":
                     self.state = "ready"
                 self._note(f"{cmd.name}: internal error {type(e).__name__}: {e}", "error")
@@ -344,7 +361,7 @@ class SimSession:
             "move_joints": self._move_joints, "move_flange": self._move_flange, "home": self._home,
             "gripper": self._gripper, "set_planner": self._set_planner, "plan": self._plan,
             "execute_plan": self._execute_plan, "clear_plan": self._clear_plan,
-            "compare_planners": self._compare_planners, "vlm_plan": self._vlm_plan,
+            "compare_planners": self._compare_planners, "vlm_plan": self._vlm_plan, "plan_vlm": self._plan_vlm,
         }
         handler = handlers.get(name)
         if handler is None:
@@ -473,6 +490,7 @@ class SimSession:
         self.motion.clear()
         self.episode_id += 1
         self.env.reset(seed, **command)
+        self.reset_blocks = self._object_positions()
         self._new_validator()
         self.seed, self.episode_command, self.plan = seed, dict(command), None
         self.selection["seed"] = seed
@@ -524,10 +542,19 @@ class SimSession:
 
     # --- chuyển động thủ công ---
 
-    def _start_motion(self, actions: np.ndarray, label: str) -> None:
+    def _start_motion(self, actions: np.ndarray, label: str, plan: dict | None = None) -> None:
+        """Queue ``actions``; ``plan`` (the kept plan being executed) records how far its execution got."""
         self.motion = deque(np.asarray(actions, dtype=np.float32))
         self.motion_label = label
+        self.motion_plan = plan
+        if plan is not None:
+            plan["run"] = {"done": 0, "end": None, "reason": ""}  # end: done | rejected | stopped | error
         self._set_state("moving", f"{label}: {len(actions)} steps ({len(actions) * self.env.dt:.1f} s)")
+
+    def _end_plan_run(self, end: str, reason: str = "") -> None:
+        if self.motion_plan is not None:
+            self.motion_plan["run"].update(end=end, reason=reason)
+            self.motion_plan = None
 
     def _joint_motion(self, q: np.ndarray, label: str) -> dict:
         env, s, w = self.env, self.safety, self.web
@@ -611,6 +638,7 @@ class SimSession:
         if self.stop_requested.is_set():
             self.stop_requested.clear()
             self.motion.clear()
+            self._end_plan_run("stopped", "STOP")
             env.robot.stop()
             s.resync()
             self._set_state("ready", "STOP: motion dropped, holding the measured joints", "warn")
@@ -622,11 +650,15 @@ class SimSession:
             verdict = s.check(candidate)
             if verdict.ok:
                 action = candidate
+                if self.motion_plan is not None:
+                    self.motion_plan["run"]["done"] += 1
                 if not self.motion:
                     s.register_hold()
+                    self._end_plan_run("done")
                     self._set_state("ready", f"{self.motion_label}: done")
             else:
                 self.motion.clear()
+                self._end_plan_run("rejected", verdict.reason)
                 s.register_hold()
                 self._set_state("ready", f"{self.motion_label}: action rejected ({verdict.reason}); holding the last "
                                          "accepted reference", "error")
@@ -669,11 +701,13 @@ class SimSession:
         self._note(f"plan ({name}): {summary.get('steps')} steps, {summary.get('planning_time_s', 0):.2f} s planning")
         return summary
 
-    def _plan_pick_place(self) -> dict:
+    def _plan_pick_place(self, command: dict | None = None, perceived: tuple | None = None) -> dict:
         """Whole pick-and-place: the stage-wise expert (each stage planned from the measured state) runs once from the
-        reset scene while the simulation waits, its accepted references are kept and the scene is reset again."""
+        reset scene while the simulation waits, its accepted references are kept and the scene is reset again.
+        ``command`` (reset arguments) defaults to the episode's; ``perceived`` = (position_m, yaw_rad) of the target
+        block as perception measured it replaces the simulator's pose as the expert's grasp target."""
         env, name = self.env, self.cfg.planner.name
-        seed, command = self.seed, dict(self.episode_command)
+        seed, command = self.seed, dict(self.episode_command if command is None else command)
         policy = create_policy(self.cfg, env)  # planner khớp (expert) bị từ chối: các giai đoạn cần A* hoặc RRT
         env.collision = env.scene_collision  # như episode: validator bắt đầu từ luật của cảnh
         _, queue, safety = make_loop(self.cfg, env, policy)
@@ -686,16 +720,32 @@ class SimSession:
             actions.append(safety.last.copy())
             tcp.append(env.robot.tcp_pose().pos.copy())
             stages.append(context.name if context is not None else "")
+            skill = SKILL_OF_STAGE.get(stages[-1])
+            if skill is not None and skill != self.planning_skill:
+                self.planning_skill = skill
+                self._publish(force=True)  # trang thấy khối kỹ năng đang được chạy thử
             return not (self.stop_requested.is_set() or self.quit.is_set())
 
+        def failed_in() -> str:
+            # khối của bước cuối đã chạy thử: nơi expert dừng (tuột khối, kẹp trượt, thả không ổn định...)
+            return SKILL_OF_STAGE.get(stages[-1], "approach") if stages else "approach"
+
         self._set_state("planning", f"dry run of the whole pick-and-place with {name}")
+        self.planning_skill = "approach"
         self._publish(force=True)
         t0 = time.perf_counter()
         try:
+            if perceived is not None:
+                # dựng đích sau reset của đúng episode sẽ chạy thử: hướng kẹp xếp theo TCP ở tư thế reset, như đích task
+                env.reset(seed, **command)
+                policy.target = env.task.perceived_target(*perceived)
             result = run_episode(env, queue, safety, seed, command=command, on_step=record, stop_on_rejection=True,
                                  max_steps=self.cfg.policy.max_episode_steps)
             if result.success:  # thả xong thì về home; kiểm tra với cảnh như lúc vừa thả
-                home = self._home_after_place(actions[-1])
+                try:
+                    home = self._home_after_place(actions[-1])
+                except CommandError as e:
+                    raise PlanFailed(str(e), "home") from None
                 actions.extend(home)
                 tcp.extend(env.kinematics.forward(a[:-1]).pos for a in home)
                 stages.extend(["home"] * len(home))
@@ -703,38 +753,62 @@ class SimSession:
             result, error = None, e.info
         finally:
             self._start_episode(seed, command)  # cảnh về đúng trạng thái reset mà lần chạy thử bắt đầu
-            self.state = "ready"
+            self.state, self.planning_skill = "ready", None
         dry_run_s = time.perf_counter() - t0
         if result is None:  # "<giai đoạn>:<lý do của từng tư thế thử>"
             stage, _, reasons = str(error.get("reason")).partition(":")
             tried = reasons.split(",") if reasons else [stage]
-            raise CommandError(f"planning with {name} failed: {tried[-1]} (stage {error.get('stage', stage)}; "
-                               f"candidate routes: {', '.join(tried)})")
+            stage = error.get("stage", stage)
+            raise PlanFailed(f"planning with {name} failed: {tried[-1]} (stage {stage}; candidate routes: "
+                             f"{', '.join(tried)})", SKILL_OF_STAGE.get(stage, failed_in()))
         if result.termination == "operator_stop":
             self.stop_requested.clear()  # STOP đã dùng để hủy lần chạy thử, không áp lên chuyển động sau
-            raise CommandError("cancelled by STOP")
+            raise PlanFailed("cancelled by STOP", failed_in())
         if not result.success:
-            raise CommandError(f"the pick-and-place dry run with {name} did not succeed: {result.termination} "
-                               f"({result.error or result.final})")
+            raise PlanFailed(f"the pick-and-place dry run with {name} did not succeed: {result.termination} "
+                             f"({result.error or result.final})", failed_in())
         counts = {}
         for stage in stages:
             counts[stage] = counts.get(stage, 0) + 1
         tcp = np.array(tcp)
         starts = [i for i in range(len(stages)) if i == 0 or stages[i] != stages[i - 1]]
         summary = {"planner": name, "success": True, "route": f"pick_place expert ({name})", "steps": len(actions),
+                   "grasp_target": "perception" if perceived is not None else "simulator",
                    "duration_s": len(actions) * env.dt,
                    "tcp_path_m": float(np.linalg.norm(np.diff(tcp, axis=0), axis=1).sum()),
                    "planning_time_s": float(policy.plan_info.get("planning_time_s", 0.0)), "dry_run_s": dry_run_s,
                    "stages": ", ".join(f"{k} {v}" for k, v in counts.items()), "lift_m": policy.plan_info.get("lift_m"),
-                   "min_clearance_m": result.min_clearance_m}
+                   "min_clearance_m": result.min_clearance_m, "skills": self._skill_blocks(stages, policy)}
         self.plan = {"actions": np.asarray(actions, dtype=np.float32), "summary": summary, "tcp": tcp,
                      "route": np.empty((0, 3)), "raw": np.empty((0, 3)), "p1": None, "marks": tcp[starts],
                      "solids": (), "margin": 0.0, "start_q": env.robot.read_state().q.copy(),
                      "objects": self._object_positions(), "executed": False, "reset": (seed, dict(command)),
-                     "search": list(policy.traces.values())}
+                     "search": list(policy.traces.values()), "skills": [SKILL_OF_STAGE.get(s, "") for s in stages]}
         summary.update(search_counts(self.plan["search"]))
         self._note(f"plan ({name}): whole pick-and-place, {len(actions)} steps, dry run {dry_run_s:.1f} s")
         return summary
+
+    def _skill_blocks(self, stages: list[str], policy) -> list[dict]:
+        """One entry per PICK_PLACE_SKILLS block of a dry run: its range in the actions (start, steps), duration,
+        planning time and what the page shows about it (free-space route, lift, release)."""
+        routes, info = policy.routes, policy.plan_info
+        blocks = []
+        for key, members in PICK_PLACE_SKILLS.items():
+            index = [i for i, stage in enumerate(stages) if stage in members]
+            # transfer_realigned: transfer lập lại khi điểm thả bị chặn lúc tới nơi
+            own = [routes[k] for stage in members for k in (stage, f"{stage}_realigned") if k in routes]
+            block = {"key": key, "start": index[0] if index else len(stages), "steps": len(index),
+                     "duration_s": len(index) * self.env.dt, "planning_time_s": sum(r["planning_time_s"] for r in own)}
+            if key in ("approach", "transfer") and own:
+                block.update(route=own[0]["planner"], waypoints=own[0].get("waypoints"))
+            elif key == "pick":
+                block["lift_m"] = info.get("lift_m")
+            elif key == "place" and info.get("release"):
+                block.update(turn_deg=90 * info["release"]["turn"], shift_m=info["release"]["shift_m"])
+            elif key == "home":
+                block["route"] = "joint"
+            blocks.append(block)
+        return blocks
 
     def _home_after_place(self, last: np.ndarray) -> np.ndarray:
         """Joint-space return home from the last accepted reference of a place (gripper kept open), at the operator
@@ -752,6 +826,8 @@ class SimSession:
         p = self.plan
         if p is None:
             raise CommandError("no plan to execute: plan first")
+        if "vlm_id" in args and p.get("vlm_id") != args["vlm_id"]:  # popup VLM chỉ chạy kế hoạch của kết quả nó hiện
+            raise CommandError("the current plan is not the plan of this VLM answer: plan it again")
         moved = np.abs(self.env.robot.read_state().q - p["start_q"]).max() > 1e-3
         if moved or np.abs(self._object_positions() - p["objects"]).max() > 1e-3:
             self.plan = None
@@ -760,7 +836,7 @@ class SimSession:
             # chuỗi gắp-thả là action vòng hở: bắt đầu lại đúng cảnh reset của lần chạy thử để vật lý trùng khớp
             self._start_episode(*p["reset"])
             self.plan = p
-        self._start_motion(p["actions"], f"planned move ({p['summary']['planner']})")
+        self._start_motion(p["actions"], f"planned move ({p['summary']['planner']})", plan=p)
         p["executed"] = True  # vẫn vẽ đường đã chạy; lần thực thi sau sẽ bị từ chối vì điểm đầu đã cũ
         return {"steps": len(p["actions"]), "duration_s": len(p["actions"]) * self.env.dt}
 
@@ -853,7 +929,8 @@ class SimSession:
                 v.update(state="error", error=item["error"])
                 self._note(f"VLM on {v['label']}: {item['error']}", "error")
                 continue
-            v.update(state="done", **self._vlm_review(item["reply"], v))
+            # detected: pose khối của perception (m, rad), là đích gắp khi lập kế hoạch theo kết quả này
+            v.update(state="done", detected=item["reply"]["objects"], **self._vlm_review(item["reply"], v))
             steps = ", ".join(f"{s['color']} -> {s['zone']}" for s in v["steps"])
             self._note(f"VLM on {v['label']} ({item['round_trip_s']:.1f} s): {steps}")
             for w in v["warnings"]:
@@ -906,6 +983,43 @@ class SimSession:
         return {"steps": reply["steps"], "rule_steps": rule_steps, "objects": objects, "warnings": warnings,
                 "timings_ms": reply["timings_ms"], "model": reply["model"]}
 
+    def _plan_vlm(self, args: dict) -> dict:
+        """Pick-and-place plan of the VLM answer ``id``: the block and drop zone the VLM chose, grasped where perception
+        measured it (not at the simulator's pose; the zone comes from the scene profile). Dry-run like the task plan and
+        executed with execute_plan. One-step plans only: there is no multi-step executor yet."""
+        v = self.vlm
+        if v is None or v["state"] != "done" or args.get("id") != v["id"]:
+            raise CommandError("no finished VLM answer with this id: run the VLM again")
+        if self.cfg.task.name != "pick_place":
+            raise CommandError("a VLM plan runs with the pick_place task only")
+        if len(v["steps"]) != 1:
+            raise CommandError(f"the VLM plan has {len(v['steps'])} steps; only one-step plans run (no multi-step "
+                               "executor yet)")
+        step = v["steps"][0]
+        if step["color"] not in self.env.task.object_colors or step["zone"] not in self.cfg.scene.place_zones:
+            raise CommandError(f"no {step['color']} block or no {step['zone']} drop zone in the scene")
+        seen = [o for o in v["detected"] if o["color"] == step["color"]]
+        if len(seen) != 1:
+            raise CommandError(f"perception found {len(seen)} {step['color']} blocks in the frame; the plan needs one")
+        # lần chạy thử và lần thực thi bắt đầu từ cảnh reset: khối phải nằm đúng chỗ reset đặt, lúc chụp lẫn bây giờ
+        frame, now = np.asarray(v["blocks"]), self._object_positions()
+        if frame.shape != self.reset_blocks.shape or max(np.abs(frame - self.reset_blocks).max(),
+                                                         np.abs(now - self.reset_blocks).max()) > 1e-3:
+            raise CommandError("the blocks are not where the scene reset put them (when the frame was taken or now): "
+                               "reset the scene and run the VLM again")
+        previous = dict(self.episode_command)
+        command = {"color": step["color"], "drop_zone": step["zone"]}
+        try:
+            summary = self._plan_pick_place(command, (seen[0]["position_m"], seen[0]["yaw_rad"]))
+        except PlanFailed as e:
+            v["motion"] = {"state": "failed", "error": str(e), "skill": e.skill}
+            self._start_episode(self.seed, previous)  # lệnh của episode trở lại như trước khi thử kế hoạch VLM
+            raise
+        self.plan["vlm_id"] = v["id"]
+        target = next(o for o in v["objects"] if o["color"] == step["color"])
+        v["motion"] = {"state": "planned", "summary": summary, "target": {**target, "zone": step["zone"]}}
+        return summary
+
     def _vlm_backends(self) -> list[dict]:
         """Where the VLM runs, for the page: address, whether the web UI starts it, and the commands that start it
         by hand (shown when it cannot be reached)."""
@@ -930,6 +1044,8 @@ class SimSession:
         out = {k: v[k] for k in VLM_PUBLIC if k in v}
         if v["state"] == "running":
             out["elapsed_s"] = time.perf_counter() - v["started"]
+        # kế hoạch đang giữ là của kết quả này: trang dùng trạng thái thực thi của "plan" trong telemetry
+        out["plan_current"] = self.plan is not None and self.plan.get("vlm_id") == v["id"]
         return out
 
     # --- trạng thái gửi trình duyệt ---
@@ -965,7 +1081,7 @@ class SimSession:
 
     def _telemetry(self) -> dict:
         out = {"type": "telemetry", "state": self.state, "version": self.version, "messages": list(self.messages),
-               "vlm": self._vlm_public()}
+               "vlm": self._vlm_public(), "planning_skill": self.planning_skill}
         env = self.env
         if env is None:
             return out
@@ -987,8 +1103,21 @@ class SimSession:
             "motion": {"label": self.motion_label, "remaining_s": len(self.motion) * env.dt} if self.motion else None,
             "task": {**task.describe(), "metrics": task.evaluate(), "pregrasp_mm": task.target_tcp_pose().pos * 1000.0},
             "blocks": blocks,
-            "plan": {**self.plan["summary"], "executed": self.plan["executed"]} if self.plan else None,
+            "plan": self._plan_public(),
         })
+        return out
+
+    def _plan_public(self) -> dict | None:
+        """Kept plan for the page: summary, whether it ran and, once executed, how far (``run.skill`` is the
+        PICK_PLACE_SKILLS block of the next action while it runs)."""
+        p = self.plan
+        if p is None:
+            return None
+        out = {**p["summary"], "executed": p["executed"]}
+        run, skills = p.get("run"), p.get("skills")
+        if run is not None:
+            running = run["end"] is None and skills is not None and run["done"] < len(skills)
+            out["run"] = {**run, "total": len(p["actions"]), "skill": skills[run["done"]] if running else None}
         return out
 
     def _publish(self, force: bool = False) -> None:

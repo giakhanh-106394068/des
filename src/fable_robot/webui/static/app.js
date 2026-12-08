@@ -3,7 +3,8 @@
 // and the 3D viewer. Units on screen: mm and degrees; the server converts to m and rad. Page text is Vietnamese;
 // server messages stay English, planner failure codes get a Vietnamese explanation here.
 
-const UI = {info: null, tele: null, ws: null, loading: false, filled: false, vlmPending: null};
+const UI = {info: null, tele: null, ws: null, loading: false, filled: false, vlmPending: null, vlmShown: null,
+  vlmPlanning: false, vlmChainKey: null};
 const $ = (id) => document.getElementById(id);
 const decoding = {};      // tên khung -> đang giải mã một JPEG
 const latestFrame = {};   // tên khung -> JPEG mới nhất chờ giải mã (khung cũ hơn bị bỏ)
@@ -14,7 +15,7 @@ const STATES = {starting: "đang khởi động", ready: "sẵn sàng", planning
 const COMMANDS = {move_joints: "Di chuyển khớp", home: "Về home", move_flange: "Di chuyển flange", gripper: "Gripper",
   instruction: "Áp dụng lệnh", reset: "Reset cảnh", configure: "Áp dụng cấu hình", set_planner: "Áp dụng planner",
   plan: "Lập kế hoạch", execute_plan: "Thực thi kế hoạch", clear_plan: "Xóa kế hoạch",
-  compare_planners: "So sánh planner", vlm_plan: "Chạy VLM"};
+  compare_planners: "So sánh planner", vlm_plan: "Chạy VLM", plan_vlm: "Lập kế hoạch theo VLM"};
 const PLANNER_KEYS = ["speed_scale", "min_clearance_m", "via_height_m"];
 const CARTESIAN_KEYS = ["timeout_s", "resolution_m", "inflation_m", "attempts"];
 
@@ -87,7 +88,11 @@ function fillSelect(select, values, current) {
 
 function renderKV(box, entries) {
   box.replaceChildren();
-  for (const [key, value, cls] of entries) box.append(el("b", "", key), el("span", cls || "", value));
+  for (const [key, value, cls] of entries) {
+    const cell = el("span", cls || "", value instanceof Node ? null : value);
+    if (value instanceof Node) cell.append(value);  // ví dụ chip màu
+    box.append(el("b", "", key), cell);
+  }
 }
 
 function toast(text, level = "info") {
@@ -278,6 +283,10 @@ function renderPlan(plan) {
   const rows = [["Planner", plan.planner], ["Số bước", `${plan.steps} (${fmt(plan.duration_s, 1)} s)`],
     ["Đường TCP (m)", fmt(plan.tcp_path_m, 3)], ["Thời gian lập (s)", fmt(plan.planning_time_s, 2)]];
   if (plan.route) rows.push(["Tuyến", plan.route]);
+  if (plan.grasp_target) {
+    rows.push(["Đích gắp", plan.grasp_target === "perception" ? "pose perception đo (kết quả VLM)"
+      : "pose thật trong mô phỏng"]);
+  }
   if (plan.stages) rows.push(["Giai đoạn", plan.stages]);
   if (plan.rrt_nodes) rows.push(["Nút RRT", String(plan.rrt_nodes)]);
   if (plan.astar_expanded) rows.push(["Ô A* đã mở", String(plan.astar_expanded)]);
@@ -300,7 +309,16 @@ function renderVlm(v, busy) {
   if (v && !running && UI.vlmPending === v.id) {  // chỉ tự mở popup cho request do tab này gửi
     UI.vlmPending = null;
     showVlm(v);
+  } else if (v && v.state === "done" && UI.vlmShown === v.id && !$("vlm-modal").hidden) {
+    renderVlmChain(v, UI.tele);  // trạng thái các khối kỹ năng theo telemetry
   }
+}
+
+function button(text, className, disabled, onClick) {
+  const node = el("button", className, text);
+  node.disabled = disabled;
+  node.addEventListener("click", onClick);
+  return node;
 }
 
 function chip(color) {
@@ -341,8 +359,10 @@ function ms(value) {
 }
 
 function showVlm(v) {
+  UI.vlmShown = v.id;
+  UI.vlmChainKey = null;
   const failed = v.state === "error";
-  $("vlm-title").textContent = failed ? `VLM lỗi · ${v.label}` : `Nhiệm vụ VLM đưa ra · ${v.label}`;
+  $("vlm-title").textContent = failed ? `VLM lỗi · ${v.label}` : `Nhiệm vụ VLM · ${v.label}`;
   const parts = [kvBox([["Câu lệnh", v.instruction], ["Service", v.url], ["Khứ hồi", `${fmt(v.round_trip_s, 2)} s`]])];
   if (failed) {
     parts.push(el("p", "bad pre", v.error));
@@ -355,30 +375,34 @@ function showVlm(v) {
       parts.push(el("h3", "", "Cách khởi động"), el("p", "muted", intro), ...backend.commands.map(commandBlock));
     }
   } else {
-    const steps = el("ol", "vlm-steps");
-    for (const s of v.steps) {
-      const item = el("li");
-      item.append("Gắp khối ", chip(s.color), " → đặt vào ô ", chip(s.zone));
-      steps.append(item);
-    }
-    parts.push(el("h3", "", `Nhiệm vụ (${v.steps.length})`), steps);
+    const t = v.timings_ms || {};
+    const model = v.model || {};
+    const usage = model.usage || {};
+    // kết quả inference: gắp khối nào, đặt vào ô nào; so với cách đọc câu theo luật
+    const answer = el("div", "vlm-answer");
+    v.steps.forEach((s, i) => {
+      const line = el("p");
+      line.append(el("b", "", `VLM${v.steps.length > 1 ? ` bước ${i + 1}` : ""}:`), " gắp khối ", chip(s.color),
+        " → đặt vào ô ", chip(s.zone), el("span", "muted", ` (${ms(t.vlm)})`));
+      answer.append(line);
+    });
     if (v.rule_steps) {
       const same = JSON.stringify(v.rule_steps) === JSON.stringify(v.steps);
       const rule = el("p", same ? "ok" : "bad");
       rule.append(same ? "Khớp với cách đọc câu theo luật: " : "Khác với cách đọc câu theo luật: ");
       v.rule_steps.forEach((s, i) => rule.append(i ? ", " : "", chip(s.color), " → ", chip(s.zone)));
-      parts.push(rule);
+      answer.append(rule);
     } else {
-      parts.push(el("p", "muted", "Câu ngoài các dạng mẫu: không có cách đọc theo luật để so sánh."));
+      answer.append(el("p", "muted", "Câu ngoài các dạng mẫu: không có cách đọc theo luật để so sánh."));
     }
-    parts.push(el("h3", "", "Kiểm tra với cảnh"));
     if (v.warnings.length) {
       const list = el("ul", "warn-list");
       for (const w of v.warnings) list.append(el("li", "", w));
-      parts.push(list);
-    } else {
-      parts.push(el("p", "ok", "Hợp lệ: khối và ô đều có trong cảnh, khối cần gắp đều được nhìn thấy."));
+      answer.append(list);
     }
+    parts.push(answer, el("h3", "", "Chuỗi kỹ năng sinh từ kết quả VLM"),
+      Object.assign(el("div"), {id: "vlm-chain"}));
+    // chi tiết: bảng perception và thời gian của service, thu gọn mặc định
     const table = el("table");
     const head = el("tr");
     for (const h of ["Màu", "X (mm)", "Y (mm)", "Yaw (°)", "Sai số xy so với mô phỏng (mm)"]) head.append(el("th", "", h));
@@ -391,20 +415,166 @@ function showVlm(v) {
         .map((text) => el("td", "", text)));
       table.append(row);
     }
-    const t = v.timings_ms || {};
-    const model = v.model || {};
-    const usage = model.usage || {};
-    parts.push(el("h3", "", `Khối nhìn thấy (perception, hệ world): ${v.objects.length}`), table,
-      el("p", "muted", "Sai số so với pose thật của mô phỏng chỉ để đánh giá, không dùng để điều khiển robot."),
-      el("h3", "", "Thời gian"),
+    parts.push(details(`Perception: ${v.objects.length} khối nhìn thấy (hệ world)`, table,
+      el("p", "muted", "Sai số so với pose thật của mô phỏng chỉ để đánh giá, không dùng để điều khiển robot.")));
+    parts.push(details("Thời gian của service",
       kvBox([["Giải mã ảnh", ms(t.decode)], ["Perception", ms(t.perception)], ["VLM", ms(t.vlm)],
         ["Tổng trong service", ms(t.total)], ["Khứ hồi từ PC", ms(v.round_trip_s * 1000)],
         ...(v.startup_s ? [["Khởi động service trên laptop", `${fmt(v.startup_s, 1)} s`]] : []),
         ["Prompt", `${model.prompt_version ?? "–"} · token vào ${usage.prompt_tokens ?? "–"}, ` +
-          `ra ${usage.completion_tokens ?? "–"}`]]));
+          `ra ${usage.completion_tokens ?? "–"}`]])));
   }
   $("vlm-body").replaceChildren(...parts);
+  if (!failed) renderVlmChain(v, UI.tele);
   $("vlm-modal").hidden = false;
+}
+
+function details(title, ...body) {
+  const box = el("details", "more");
+  box.append(el("summary", "", title), ...body);
+  return box;
+}
+
+async function planVlm(id) {
+  UI.vlmPlanning = true;
+  if (UI.tele && UI.tele.vlm) renderVlmChain(UI.tele.vlm, UI.tele);
+  try {
+    await run("plan_vlm", {id}, "Đang chạy thử chuỗi gắp-thả theo kết quả VLM…");
+  } finally {
+    UI.vlmPlanning = false;
+  }
+}
+
+// khối kỹ năng sau "phát hiện vật", theo PICK_PLACE_SKILLS của server
+const MOTION_SKILLS = ["approach", "pick", "transfer", "place", "home"];
+const SKILL_LABELS = {wait: "chờ lập kế hoạch", passed: "chạy thử: qua", planning: "đang chạy thử…",
+  planned: "đã lập kế hoạch", done: "xong", bad: "lỗi ở khối này", ok: "xong"};
+
+// trạng thái từng khối chuyển động: wait | passed | planning | planned | run | done | bad
+function skillStates(v, t, plan) {
+  const m = v.motion || null;
+  const states = {};
+  const upTo = (current, here) => MOTION_SKILLS.forEach((k, i) => {
+    states[k] = i < current ? "passed" : i === current ? here : "wait";
+  });
+  if (UI.vlmPlanning) upTo(Math.max(0, MOTION_SKILLS.indexOf(t.planning_skill)), "planning");
+  else if (m && m.state === "failed") upTo(Math.max(0, MOTION_SKILLS.indexOf(m.skill)), "bad");
+  else if (m && m.state === "planned" && plan) {
+    const progress = plan.run;
+    for (const b of plan.skills) {
+      let s = "planned";
+      // dừng giữa khối (validator từ chối, DỪNG): khối đó lỗi, các khối sau giữ "đã lập kế hoạch"
+      if (progress && progress.done >= b.start + b.steps) s = "done";
+      else if (progress && progress.done >= b.start) s = progress.end === null ? "run" : "bad";
+      states[b.key] = s;
+    }
+  } else MOTION_SKILLS.forEach((k) => { states[k] = "wait"; });
+  return states;
+}
+
+function skillCard(no, title, kind, status, label, lines) {
+  const card = el("div", "skill sk-" + status);
+  const head = el("div", "skill-head");
+  head.append(el("span", "skill-no", String(no)), el("b", "", title));
+  card.append(head, el("div", "skill-kind", kind), el("div", "skill-state", label));
+  for (const line of lines) {
+    const row = el("div", "skill-line");
+    row.append(...(Array.isArray(line) ? line : [line]));
+    card.append(row);
+  }
+  return card;
+}
+
+// chuỗi khối kỹ năng sinh từ kết quả VLM: phát hiện vật -> tiếp cận (motion plan) -> gắp -> tới điểm thả
+// (motion plan) -> thả -> về home; trạng thái theo telemetry (chạy thử, thực thi, kết quả)
+function renderVlmChain(v, t) {
+  const box = $("vlm-chain");
+  if (!box || !t || t.q_deg === undefined) return;
+  const busy = t.state !== "ready" || t.halted;
+  const m = v.motion || null;
+  const plan = v.plan_current ? t.plan : null;
+  const progress = plan && plan.run;  // tiến độ thực thi; không đặt tên run: che hàm run()
+  const metrics = (t.task && t.task.metrics) || {};
+  const key = JSON.stringify([v.id, busy, m, v.plan_current, plan && plan.executed, progress, UI.vlmPlanning,
+    t.planning_skill, metrics.success, fmt(metrics.error_xy_m * 1000, 0), t.task && t.task.task]);
+  if (key === UI.vlmChainKey) return;
+  UI.vlmChainKey = key;
+  if (v.steps.length !== 1) {
+    box.replaceChildren(el("p", "bad", `Plan có ${v.steps.length} bước: chưa có executor nhiều bước, chỉ chạy được ` +
+      "plan một bước."));
+    return;
+  }
+  const step = v.steps[0];
+  const planner = (UI.info && UI.info.planner && UI.info.planner.name) || "planner";
+  const states = skillStates(v, t, plan);
+  const blocks = {};
+  for (const b of (plan ? plan.skills : [])) blocks[b.key] = b;
+  const label = (k) => {
+    const b = blocks[k];
+    if (states[k] === "run") return `đang thực thi ${fmt(100 * (progress.done - b.start) / Math.max(1, b.steps), 0)}%`;
+    if (states[k] === "bad" && progress) return progress.end === "rejected" ? "validator từ chối" : "dừng ở khối này";
+    return SKILL_LABELS[states[k]];
+  };
+  const timing = (b) => (b ? [`lập ${fmt(b.planning_time_s, 2)} s · chạy ${fmt(b.duration_s, 1)} s`] : []);
+  const route = (b) => (b && b.route ? [`${b.route}, ${b.waypoints ?? "–"} waypoint`] : []);
+
+  // 1. phát hiện vật: kết quả perception của khối VLM chọn
+  const o = v.objects.find((x) => x.color === step.color);
+  const detect = o
+    ? skillCard(1, "Phát hiện vật", `perception · ${v.label}`, "ok", "thấy khối", [
+      [chip(o.color), ` (${fmt(o.x_mm, 0)}, ${fmt(o.y_mm, 0)}) mm`], `yaw ${fmt(o.yaw_deg, 1)}°`,
+      `sai số ${o.error_mm === null ? "–" : fmt(o.error_mm, 1) + " mm"} · ${ms((v.timings_ms || {}).perception)}`])
+    : skillCard(1, "Phát hiện vật", `perception · ${v.label}`, "bad", `không thấy khối ${step.color}`, []);
+  const zoneLine = (text) => [text, chip(step.zone)];
+  const cards = [detect,
+    skillCard(2, "Tiếp cận vật", `motion plan · ${planner}`, states.approach, label("approach"),
+      blocks.approach ? [...route(blocks.approach), ...timing(blocks.approach)] : ["tới tư thế tiền-gắp trên khối"]),
+    skillCard(3, "Gắp vật", "pick: hạ · kẹp · nhấc", states.pick, label("pick"),
+      blocks.pick ? [`nhấc ${fmt((blocks.pick.lift_m || 0) * 1000, 0)} mm`, ...timing(blocks.pick)]
+        : ["hạ thẳng, đóng kẹp, nhấc lên"]),
+    skillCard(4, "Tới điểm thả", `motion plan · ${planner}`, states.transfer, label("transfer"),
+      [zoneLine("trên ô "), ...route(blocks.transfer), ...timing(blocks.transfer)]),
+    skillCard(5, "Thả vật", "place: hạ · mở · rút", states.place, label("place"),
+      blocks.place ? [zoneLine("vào ô "), `xoay cổ tay ${fmt(blocks.place.turn_deg, 0)}°`, ...timing(blocks.place)]
+        : [zoneLine("hạ vào ô "), "mở kẹp, rút lên"]),
+    skillCard(6, "Về home", "không gian khớp", states.home, label("home"),
+      blocks.home ? [`chạy ${fmt(blocks.home.duration_s, 1)} s`] : ["về tư thế home"])];
+  const flow = el("div", "flow");
+  cards.forEach((card, i) => flow.append(...(i ? [el("span", "flow-arrow", "→"), card] : [card])));
+
+  // điều khiển và kết quả của cả chuỗi
+  const bar = el("div", "row chain-bar");
+  const notes = [];
+  if (t.task && t.task.task !== "pick_place") {
+    notes.push(el("p", "bad", "Chỉ chạy được với task pick_place (đổi trong mục Cấu hình rồi chạy lại VLM)."));
+  } else if (!o) {
+    notes.push(el("p", "bad", `Perception không thấy khối ${step.color}: không lập kế hoạch được.`));
+  } else if (UI.vlmPlanning) {
+    bar.append(el("span", "", "Đang chạy thử cả chuỗi trong mô phỏng; robot chưa chuyển động…"));
+  } else if (!plan || (m && m.state === "failed")) {
+    bar.append(button(m ? "Lập kế hoạch lại" : "Lập kế hoạch chuyển động", "primary", busy, () => planVlm(v.id)),
+      el("span", "muted", "Chạy thử cả chuỗi trong mô phỏng; đích gắp là pose perception, tâm ô lấy từ cấu hình."));
+    if (m && m.state === "failed") notes.push(el("p", "bad pre", errorText(m.error)));
+    else if (m && m.state === "planned") notes.push(el("p", "muted", "Kế hoạch trước không còn được giữ (đã lập " +
+      "kế hoạch khác, đổi cảnh hoặc đã thực thi rồi reset)."));
+  } else if (!plan.executed) {
+    bar.append(button("Thực thi", "primary", busy, () => run("execute_plan", {vlm_id: v.id})),
+      el("span", "muted", `${plan.steps} bước (${fmt(plan.duration_s, 1)} s); từng action qua validator, ` +
+        "DỪNG/Esc hủy."));
+  } else if (progress && progress.end === null) {
+    bar.append(el("span", "", `Đang thực thi… còn ${fmt(t.motion ? t.motion.remaining_s : 0, 1)} s`));
+  } else if (progress && progress.end !== "done") {
+    const why = progress.reason ? `${progress.end}: ${progress.reason}` : progress.end;
+    notes.push(el("p", "bad", `Thực thi dừng giữa chừng (${why}); robot giữ reference cuối.`));
+  } else if (metrics.success) {
+    notes.push(el("p", "ok", `Kết quả (mô phỏng chấm): thành công, khối nằm trọn trong ô, đã nhả và đứng yên; ` +
+      `lệch tâm ô ${fmt(metrics.error_xy_m * 1000, 1)} mm.`));
+  } else {
+    const failed = ["lifted", "inside", "on_table", "released", "settled"].filter((k) => !metrics[k]);
+    notes.push(el("p", "bad", `Kết quả (mô phỏng chấm): chưa đạt (${failed.join(", ") || "–"}); lệch tâm ô ` +
+      `${fmt(metrics.error_xy_m * 1000, 1)} mm.`));
+  }
+  box.replaceChildren(flow, bar, ...notes);
 }
 
 function renderLog(messages) {
@@ -581,6 +751,7 @@ function setupButtons() {
     }
   });
   $("vlm-show").addEventListener("click", () => { if (UI.tele && UI.tele.vlm) showVlm(UI.tele.vlm); });
+  $("vlm-stop").onclick = () => $("stop").click();
   $("vlm-close").addEventListener("click", () => { $("vlm-modal").hidden = true; });
   $("vlm-modal").addEventListener("click", (event) => {
     if (event.target === $("vlm-modal")) $("vlm-modal").hidden = true;  // bấm ra ngoài hộp thoại

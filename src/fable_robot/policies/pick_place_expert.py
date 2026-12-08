@@ -65,7 +65,8 @@ class PickPlaceExpertPolicy(Policy):
             raise ConfigError(f"planner={cfg.planner.name!r}: the pick_place expert needs cartesian_astar or "
                               "bidirectional_rrt")
         self.env, self.cfg = env, cfg
-        # pose phôi, các pose tiền-gắp và tâm ô thả để lập kế hoạch: của task (đặc quyền) hoặc ước lượng của vlm_planner
+        # pose phôi, các pose tiền-gắp và tâm ô thả để lập kế hoạch: của task (đặc quyền) hoặc PerceivedTarget
+        # (pose khối do perception đo; web UI đặt khi chạy kết quả VLM)
         self.target = env.task
         self.chunk_size = cfg.policy.chunk_size
         self.local_safety = replace(cfg.safety, min_tcp_height_m=GRASP_FLOOR_M)
