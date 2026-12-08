@@ -1,5 +1,7 @@
 # Fable Robot
 
+![Giao diện Fable Robot với mô phỏng UR3e, hai camera và bảng điều khiển sáu khớp](docs/dashboard.png)
+
 Nền mô phỏng UR3e tách từ ARM-vla: mô hình MuJoCo của UR3e + Robotiq 2F-85 + hai camera RealSense D435i
 (`e2h` nhìn từ bàn, `eih` gắn cổ tay), FK/IK, lập kế hoạch chuyển động (không gian khớp, A* Cartesian, RRT hai chiều),
 bộ kiểm tra an toàn, hai task (reaching, pick_place) với expert viết sẵn, và web UI cục bộ.
