@@ -175,8 +175,17 @@ function buildJoints(robot) {
     const input = Object.assign(el("input"), {type: "number", step: "1", id: "jt-" + i,
       min: fmt(j.lo_deg, 0), max: fmt(j.hi_deg, 0)});
     const cell = el("td");
-    cell.append(input);
+    const slider = Object.assign(el("input"), {
+      type: "range", min: input.min, max: input.max, step: "0.1", id: "angle-" + i
+    });
+    slider.setAttribute("aria-label", "Góc đích " + j.name);
+    input.setAttribute("aria-label", "Độ " + j.name);
+    slider.oninput = () => { input.value = slider.value; };
+    input.oninput = () => { slider.value = input.value; };
+    cell.append(slider, input);
     row.append(el("td", "", j.name), el("td", "", "–"), cell, el("td", "muted", `${fmt(j.lo_deg, 0)} … ${fmt(j.hi_deg, 0)}`));
+    row.children[0].title = j.name;
+    row.children[0].textContent = "J" + (i + 1);
     row.children[1].id = "jm-" + i;
     box.append(row);
   });
@@ -187,7 +196,7 @@ function buildCams(cameras) {
   const box = $("cams");
   box.replaceChildren(...cameras.map((key) => {
     const card = el("div", "cam");
-    const role = key === "eih" ? "eye-in-hand" : key === "e2h" ? "eye-to-hand" : "camera";
+    const role = key === "eih" ? "Camera cổ tay" : key === "e2h" ? "Camera toàn cảnh" : "camera";
     const canvas = Object.assign(el("canvas"), {id: "cam-" + key, width: 320, height: 240});
     card.append(el("div", "title", `${key} · ${role} RGB`), canvas);
     return card;
@@ -197,7 +206,7 @@ function buildCams(cameras) {
 // ---------- cập nhật theo telemetry ----------
 
 function takeJoints(t) {
-  t.q_deg.forEach((v, i) => { const input = $("jt-" + i); if (input) input.value = fmt(v, 1); });
+  t.q_deg.forEach((v, i) => { const input = $("jt-" + i); if (input) $("angle-" + i).value = input.value = fmt(v, 1); });
 }
 
 function takeFlange(t) {
@@ -426,6 +435,7 @@ function showFrame(name, blob) {
         canvas.height = bitmap.height;
       }
       canvas.getContext("2d").drawImage(bitmap, 0, 0);
+      if (name === "viewer") frames++;
     }
     bitmap.close();
   }).catch((error) => console.warn(`frame ${name}: ${error}`)).finally(() => {
@@ -589,3 +599,40 @@ window.addEventListener("DOMContentLoaded", () => {
   setupButtons();
   loadSession().then(connect);
 });
+
+let frames = 0, sampledAt = performance.now();
+setInterval(() => {
+  const now = performance.now();
+  $("fps").textContent = Math.round(frames * 1000 / (now - sampledAt)) + " FPS";
+  frames = 0;
+  sampledAt = now;
+}, 1000);
+
+const panels = [...document.querySelectorAll(".right > section")];
+const tools = [...document.querySelectorAll("nav button")];
+const icons = [
+  "M4 6h16M4 12h16M4 18h16M8 3v6m8 0v6m-6 0v6",
+  "M12 2l3 7 7 3-7 3-3 7-3-7-7-3 7-3Z",
+  "M5 17V9a4 4 0 0 1 8 0v6a3 3 0 0 0 6 0V5m-3 3 3-3 3 3M3 17h4v4H3Z",
+  "M2 12h5l3-8 4 16 3-8h5",
+  "M4 4h6v6H4zM14 4h6v6h-6zM4 14h6v6H4zM14 14h6v6h-6z"
+];
+tools.forEach((button, i) => {
+  button.insertAdjacentHTML("afterbegin", '<svg aria-hidden="true" viewBox="0 0 24 24"><path d="' + icons[i] + '"/></svg>');
+  button.onclick = () => {
+    panels.forEach((panel, k) => { panel.hidden = k !== Number(button.dataset.panel); });
+    tools.forEach(b => b.setAttribute("aria-pressed", String(b === button)));
+  };
+});
+tools[0].click();
+$("level").onchange = () => {
+  const basic = $("level").value === "basic";
+  document.body.classList.toggle("basic", basic);
+  if (basic) document.querySelector('[name="plan-target"][value="task"]').checked = true;
+};
+$("level").onchange();
+$("expand").onclick = () => {
+  const wide = document.body.classList.toggle("wide");
+  $("expand").setAttribute("aria-pressed", String(wide));
+  $("expand").textContent = wide ? "Thu gọn" : "Mở rộng";
+};

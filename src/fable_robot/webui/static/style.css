@@ -68,3 +68,83 @@ td input { width: 90px; }
 .chip { display: inline-flex; align-items: center; gap: 5px; padding: 0 7px; border-radius: 4px; background: #2a313b; }
 .chip i { width: 10px; height: 10px; border-radius: 2px; display: inline-block; }
 @media (max-width: 1000px) { main { grid-template-columns: 1fr; } }
+
+/* Workspace */
+:root {
+  color-scheme:dark; --bg:#0b1018; --panel:#141c28; --line:#2c3849;
+  --text:#edf3fc; --muted:#a8b7cb; --accent:#74b7ff; accent-color:#509eff;
+}
+body {font:14px/1.5 "Segoe UI",sans-serif}
+header {position:sticky;top:0;z-index:3;background:#101722;padding:13px 2vw;flex-wrap:wrap}
+header h1,.bar,nav button {display:flex;align-items:center;gap:10px}
+header svg,nav strong,#fps {color:var(--accent)}
+.sim,nav strong {font:bold 11px monospace;letter-spacing:1.4px}
+.sim {color:#91c5ff;border:1px solid #30537c;padding:4px 8px;border-radius:5px}
+#clock,#fps,#joints td {font:13px Consolas,monospace}
+button,input,select {border-radius:7px;padding:8px;background:#0d1520}
+button {background:#202d3e;padding:9px 13px;font-weight:600}
+button.primary,#joints-move {background:#2066cd;border-color:#418afb;color:white}
+button.danger {background:#bc303e;color:white;padding-inline:19px}
+small {margin-left:8px;font-weight:400}
+main {max-width:1770px;margin:auto;padding:22px 2vw;grid-template-columns:170px minmax(0,1fr) minmax(380px,32%);gap:20px;align-items:start}
+nav {display:grid;gap:6px;position:sticky;top:96px}
+nav strong {padding:10px}
+nav button {background:none;border-color:transparent;color:var(--muted);text-align:left}
+nav svg {width:20px;height:20px;fill:none;stroke:currentColor;stroke-width:1.7;stroke-linejoin:round;stroke-linecap:round}
+nav button[aria-pressed=true] {background:#193558;color:#acd4ff;border-color:#30537c}
+nav label {margin-top:16px;padding:14px 5px;border-top:1px solid var(--line)}
+.stage,section,.cam,details {background:var(--panel);border:1px solid var(--line);border-radius:12px;overflow:auto}
+.bar,details,.cam .title {padding:12px 16px}
+.bar b {font-size:17px}
+#fps {margin-left:auto}
+#viewer {max-height:55vh;object-fit:contain;background:#080c12;border-radius:0}
+.hint,.overlays {padding:9px 15px;margin:0}
+.overlays {padding-top:0;gap:12px}
+.cams {gap:14px;margin:14px 0}
+.cam .title {margin:0;color:var(--text);font-weight:600}
+summary {cursor:pointer;font-weight:600}
+section {padding:20px}
+h2 {font-size:21px;letter-spacing:-.35px}
+section p {color:var(--muted);margin:6px 0 16px}
+section h3 {border-top:1px solid var(--line);padding-top:15px;margin-top:20px;font-size:15px;color:var(--text)}
+section .row {margin-top:14px}
+label {gap:6px}
+.grid2,.grid3 {gap:12px;grid-template-columns:repeat(2,minmax(0,1fr))}
+.grid3 {grid-template-columns:repeat(3,minmax(0,1fr))}
+#joints td,#joints th {padding:9px 4px}
+#joints th {color:var(--muted);font-size:12px;text-align:left}
+#joints td:first-child {color:#99caff;overflow-wrap:anywhere;max-width:78px}
+#joints td:nth-child(3) {display:flex;align-items:center;gap:7px}
+#joints input[type=range] {padding:0;flex:1;width:100%;cursor:pointer}
+#joints input[type=number] {width:77px}
+.basic .advanced,.basic #joints tr>:last-child,[hidden] {display:none!important}
+#grip-open,#grip-close {flex:1}
+#grip-state {width:100%}
+.kv {grid-template-columns:minmax(0,38%) minmax(0,1fr);overflow-wrap:anywhere}
+.wide main {display:block}
+.wide nav,.wide .right {display:none}
+.wide #viewer {max-height:72vh}
+.modal {z-index:5}
+#toast {z-index:6}
+@media(max-width:1200px){
+ main {grid-template-columns:minmax(0,1fr) minmax(380px,40%)}
+ nav {position:static;grid-column:1/-1;display:flex;flex-wrap:wrap;align-items:center}
+ nav strong {display:none}
+ nav label {margin:0;padding:0;border:0;flex-direction:row;align-items:center}
+}
+@media(max-width:850px){
+ main {display:flex;flex-direction:column;gap:12px}
+ main>* {width:100%}
+ .left {display:contents}
+ .stage {order:-2}
+ nav {order:-1}
+ header {gap:6px;padding:8px}
+ #robot-name,#clock,.sim,nav svg,small {display:none}
+ nav button {padding:7px}
+ section {padding:12px}
+ #viewer {max-height:35vh}
+ .right {order:0}
+ .cams,details {order:1}
+ .wide .left {display:block}
+ #joints td:first-child {max-width:56px}
+}
